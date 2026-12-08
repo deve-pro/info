@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SIM / CNIC Lookup &middot; deve-pro</title>
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+       background:#0d1117;color:#e6edf3;font-family:ui-monospace,Consolas,monospace}
+  .card{width:min(680px,92vw);background:#161b22;border:1px solid #30363d;border-radius:12px;
+        padding:28px;box-shadow:0 10px 40px #0008}
+  h1{font-size:18px;margin:0 0 4px;letter-spacing:.5px}
+  .tag{font-size:11px;color:#8b949e;border:1px solid #30363d;border-radius:999px;
+       padding:1px 7px;vertical-align:middle;font-weight:400;letter-spacing:0}
+  .sub{color:#8b949e;font-size:12px;margin-bottom:16px;word-break:break-all}
+  .sub b{color:#3fb950;font-weight:600}
+  .row{display:flex;gap:8px;margin-top:8px}
+  input{flex:1;background:#0d1117;border:1px solid #30363d;border-radius:8px;color:#e6edf3;
+        padding:12px;font:inherit;outline:none;min-width:0}
+  input:focus{border-color:#58a6ff}
+  button{background:#238636;color:#fff;border:0;border-radius:8px;padding:12px 18px;
+         font:inherit;cursor:pointer;white-space:nowrap}
+  button:hover{background:#2ea043}
+  button:disabled{opacity:.55;cursor:progress}
+  button.ghost{background:#21262d;border:1px solid #30363d}
+  button.ghost:hover{background:#30363d}
+  button.retry{padding:2px 8px;font-size:11px;margin-left:6px;vertical-align:baseline}
+  .seg{display:inline-flex;background:#0d1117;border:1px solid #30363d;border-radius:8px;overflow:hidden;margin-bottom:2px}
+  .seg button{background:transparent;border:0;border-radius:0;padding:7px 16px;font-size:12px;color:#8b949e}
+  .seg button.active{background:#21262d;color:#e6edf3;box-shadow:inset 0 0 0 1px #30363d}
+  pre{margin:16px 0 0;background:#0d1117;border:1px solid #30363d;border-radius:8px;
+      padding:14px;font-size:12px;white-space:pre-wrap;word-break:break-all;min-height:40px}
+  .ok{color:#3fb950}.err{color:#f85149}.dim{color:#8b949e}
+  details{margin-top:14px;color:#8b949e;font-size:12px}
+  summary{cursor:pointer}
+  a{color:#58a6ff}
+  .foot{margin-top:20px;padding-top:14px;border-top:1px solid #21262d;font-size:11px;
+        color:#8b949e;text-align:center;letter-spacing:.3px}
+  .foot a{color:#8b949e;text-decoration:none}
+  .foot a:hover{color:#58a6ff}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>SIM / CNIC LOOKUP <span class="tag">v2 &middot; hardened</span></h1>
+  <div class="sub" id="cfg">resolving latest config&hellip;</div>
+
+  <div class="seg">
+    <button id="mode-number" class="active" onclick="setMode('number')">Number</button>
+    <button id="mode-cnic" onclick="setMode('cnic')">CNIC</button>
+  </div>
+
+  <div class="row">
+    <input id="n" placeholder="03001234567 &middot; 11 digits" autofocus maxlength="11" inputmode="numeric"
+           onkeydown="if(event.key==='Enter')go()">
+    <button id="go" onclick="go()">Lookup</button>
+  </div>
+
+  <div class="row">
+    <input id="proxy" placeholder="optional CORS proxy prefix (tried before the built-in relays)">
+    <button class="ghost" onclick="saveProxy()">Save</button>
+  </div>
+
+  <pre id="out">ready.</pre>
+
+  <details>
+    <summary>why does the lookup need a proxy?</summary>
+    omrsite.com sends no CORS headers, so the browser refuses to read its response from
+    another origin. GitHub Pages is static, there is no server to hide that.
+    This page tries your proxy first, then a few public relays, and remembers whichever
+    relay worked last. If every relay fails, the direct URL is printed for the address bar.
+  </details>
+
+  <div class="foot">
+    built by <a href="https://github.com/deve-pro/" target="_blank" rel="noopener">deve-pro</a>
+    &nbsp;&middot;&nbsp; <a href="https://github.com/deve-pro/info" target="_blank" rel="noopener">info</a>
+  </div>
+</div>
+
+<script>
+const API_KEY = "AIzaSyAm8xw9SxnGyLy7u-8aWChindx3k1yW_YM";
+const APP_ID  = "1:683353167572:android:6676be59da8807f0954d41";
+const PROJ    = "683353167572";
+const PKG     = "com.alphastore.simownerdetails";
+
+// ordered fallback relays; the first one that returns JSON wins
+const PROXIES = [
+  "https://api.cors.lol/?url=",
+  "https://api.allorigins.win/raw?url=",
+  "https://r.jina.ai/",
+];
+const LS_PROXY = "sim_proxy";
+const LS_GOOD  = "sim_good_proxy";
+const RELAY_TIMEOUT_MS = 12000;
+
+let baseUrl = "";
+let busy = false;
+let mode = "number"; // "number" (11 digits) or "cnic" (13 digits)
+const $ = id => document.getElementById(id);
+
+function esc(s){
+  return String(s == null ? "" : s).replace(/[&<>"']/g,
+    c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function lsGet(k){ try{ return localStorage.getItem(k) || ""; }catch(_){ return ""; } }
+function lsSet(k, v){ try{ localStorage.setItem(k, v); }catch(_){} }
+function now(){ return (globalThis.performance && performance.now) ? performance.now() : Date.now(); }
+
+function rand22(){
+  const abc = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  return Array.from(crypto.getRandomValues(new Uint8Array(22)),
+    b => abc[b % abc.length]).join("");
+}
+
+async function readJson(res, what){
+  const text = await res.text();
+  if(!res.ok) throw new Error(what + " HTTP " + res.status);
+  try{ return JSON.parse(text); }
+  catch(_){ throw new Error(what + " returned non-JSON"); }
+}
+
+async function fetchBaseUrl(){
+  const fid = rand22();
+  const instRes = await fetch(
+    `https://firebaseinstallations.googleapis.com/v1/projects/${PROJ}/installations`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": API_KEY,
+        "X-Android-Package": PKG,
+      },
+      body: JSON.stringify({appId: APP_ID, authVersion: "FIS_v2", fid, sdkVersion: "a:17.0.0"}),
+    });
+  const inst = await readJson(instRes, "installations");
+  const auth = (inst.authToken && inst.authToken.token) || "";
+
+  const rcRes = await fetch(
+    `https://firebaseremoteconfig.googleapis.com/v1/projects/${PROJ}/namespaces/firebase:fetch?key=${API_KEY}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `InstallationAuthToken ${auth}`,
+        "X-Android-Package": PKG,
+      },
+      body: JSON.stringify({
+        appInstanceId: inst.fid || fid, appInstanceIdToken: auth, appId: APP_ID,
+        countryCode: "PK", languageCode: "en", platformVersion: "31",
+        timeZone: "Asia/Karachi", appVersion: "4", appBuild: "4",
+        packageName: PKG, sdkVersion: "21.0.0",
+      }),
+    });
+  const cfg = await readJson(rcRes, "remote config");
+  const e = (cfg.entries || {}).api_base_url;
+  const url = typeof e === "string" ? e : (e && e.value) || "";
+  if(!url) throw new Error("api_base_url missing from remote config");
+  return url;
+}
+
+function buildUrl(number){
+  let u = baseUrl + encodeURIComponent(number);
+  u += (u.includes("?") ? "&" : "?") + "package=" + PKG;
+  return u;
+}
+
+async function init(attempt){
+  attempt = attempt || 0;
+  $("cfg").innerHTML = attempt
+    ? "config failed, retrying once&hellip;"
+    : "resolving latest config&hellip;";
+  try{
+    baseUrl = await fetchBaseUrl();
+    $("cfg").innerHTML = "live endpoint: <b>" +
+      esc(baseUrl.replace(/password=[^&]*/, "password=***")) + "</b>";
+  }catch(e){
+    if(attempt < 1) return init(attempt + 1);
+    baseUrl = "";
+    $("cfg").innerHTML = '<span class="err">config fetch failed: ' +
+      esc(e && e.message || e) + '</span>' +
+      '<button class="ghost retry" onclick="init()">retry</button>';
+  }
+}
+
+function saveProxy(){
+  lsSet(LS_PROXY, $("proxy").value.trim());
+  $("out").className = "";
+  $("out").textContent = "proxy saved.";
+}
+
+function normalizeNumber(raw){
+  return String(raw == null ? "" : raw).replace(/[\s\-()]/g, "");
+}
+
+function setMode(m){
+  mode = m;
+  const isNum = mode === "number";
+  const inp = $("n");
+  inp.value = "";
+  inp.placeholder = isNum ? "03001234567 \u00b7 11 digits" : "1234512345671 \u00b7 13-digit CNIC";
+  inp.maxLength = isNum ? 11 : 13;
+  const bn = $("mode-number"), bc = $("mode-cnic");
+  if(bn) bn.className = isNum ? "active" : "";
+  if(bc) bc.className = isNum ? "" : "active";
+}
+
+function validateNumber(n){
+  const label = mode === "number" ? "number" : "CNIC";
+  const want = mode === "number" ? 11 : 13;
+  if(!n) return "enter a " + label + " first.";
+  if(!/^\d+$/.test(n)) return label + " must be digits only.";
+  if(n.length !== want){
+    if(n.length === (mode === "number" ? 13 : 11))
+      return "that looks like a " + (mode === "number" ? "CNIC" : "number") + " - switch the mode above.";
+    return label + " must be exactly " + want + " digits (got " + n.length + ").";
+  }
+  return "";
+}
+
+function relayTarget(prefix, url){
+  if(!prefix) return url;
+  if(prefix === "https://r.jina.ai/") return prefix + url; // jina wants the raw target URL
+  return prefix + encodeURIComponent(url);
+}
+
+function relayLabel(prefix){
+  if(!prefix) return "direct";
+  try{ return new URL(prefix).host; }catch(_){ return prefix.slice(0, 60); }
+}
+
+function relayList(){
+  const user = ($("proxy").value.trim() || lsGet(LS_PROXY)).trim();
+  const good = lsGet(LS_GOOD).trim();
+  const list = [];
+  for(const p of [user, good].concat(PROXIES)) if(p && !list.includes(p)) list.push(p);
+  return list;
+}
+
+// parse JSON, or salvage it from wrapper junk by slicing first '{' .. last '}'
+function extractJson(text){
+  const t = String(text == null ? "" : text).trim();
+  if(!t) return {ok:false, raw:""};
+  try{ return {ok:true, value: JSON.parse(t)}; }catch(_){}
+  const a = t.indexOf("{"), b = t.lastIndexOf("}");
+  if(a >= 0 && b > a){
+    try{ return {ok:true, value: JSON.parse(t.slice(a, b + 1))}; }catch(_){}
+  }
+  return {ok:false, raw:t};
+}
+
+async function fetchWithTimeout(target, ms, headers){
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try{ return await fetch(target, {signal: ctl.signal, headers}); }
+  finally{ clearTimeout(timer); }
+}
+
+// API-side hints that our cached baseUrl/password is stale
+function looksStale(j){
+  const e = (j && typeof j.error === "string") ? j.error.toLowerCase() : "";
+  return e.includes("invalid password") || e.includes("access denied") ||
+         e.includes("whitelist");
+}
+
+async function tryRelays(url, t0){
+  const out = $("out");
+  let last = {label: "-", detail: "", raw: ""};
+  for(const prefix of relayList()){
+    const label = relayLabel(prefix);
+    out.textContent = "trying " + label + "\u2026";
+    try{
+      const res = await fetchWithTimeout(relayTarget(prefix, url), RELAY_TIMEOUT_MS,
+        prefix === "https://r.jina.ai/" ? {"X-Return-Format": "text"} : undefined);
+      const text = await res.text();
+      const parsed = extractJson(text);
+      if(parsed.ok){
+        if(prefix) lsSet(LS_GOOD, prefix);
+        return {hit: true, label, ms: Math.round(now() - t0), value: parsed.value};
+      }
+      last = {label, detail: "non-JSON body", raw: parsed.raw};
+    }catch(e){
+      last = {label, detail: (e && e.message) ? e.message : String(e), raw: ""};
+    }
+  }
+  return {hit: false, last, ms: Math.round(now() - t0)};
+}
+
+async function go(){
+  if(busy) return;
+  const out = $("out"), btn = $("go");
+  const n = normalizeNumber($("n").value);
+  const bad = validateNumber(n);
+  if(bad){ out.className = "err"; out.textContent = bad; return; }
+  if(!baseUrl){
+    out.className = "err";
+    out.textContent = "latest config not loaded yet" +
+      ($("cfg").innerHTML.includes("retry") ? " - hit retry above." : " - wait a moment.");
+    return;
+  }
+  busy = true;
+  if(btn) btn.disabled = true;
+  const t0 = now();
+  out.className = "";
+  out.textContent = "querying\u2026";
+  try{
+    let url = buildUrl(n);
+    let result = await tryRelays(url, t0);
+    // the API answered but rejected our credentials -> they changed something
+    // upstream; re-pull Remote Config and retry once with the fresh endpoint.
+    if(result.hit && looksStale(result.value)){
+      out.textContent = "api rejected the cached config, refreshing\u2026";
+      baseUrl = "";
+      await init();
+      if(baseUrl){
+        url = buildUrl(n);
+        const retry = await tryRelays(url, t0);
+        if(retry.hit) result = retry;
+      }
+    }
+    if(result.hit){
+      const j = result.value;
+      out.className = (j && (j.error || j.raw)) ? "err" : "ok";
+      out.textContent = "relay: " + result.label + "  \u00b7  " + result.ms + " ms\n\n" +
+        JSON.stringify(j, null, 2);
+      return;
+    }
+    const last = result.last;
+    out.className = "err";
+    let msg = "all relays failed (" + result.ms + " ms). last attempt: " +
+      esc(last.label) + (last.detail ? " \u2014 " + esc(last.detail) : "");
+    msg += "<br><br>direct url (click or paste in the address bar, works fine):<br>" +
+      '<a href="' + esc(url) + '" target="_blank" rel="noopener">' + esc(url) + "</a>";
+    if(last.raw){
+      const raw = last.raw.length > 1500 ? last.raw.slice(0, 1500) + "\u2026 [truncated]" : last.raw;
+      msg += "<br><br>raw text from the last attempt:<br>" + esc(raw);
+    }
+    out.innerHTML = msg;
+  }finally{
+    busy = false;
+    if(btn) btn.disabled = false;
+  }
+}
+
+$("proxy").value = lsGet(LS_PROXY);
+init();
+</script>
+</body>
+</html>
